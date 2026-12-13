@@ -135,9 +135,14 @@ jobs:
           if (!(Test-Path $desktop)) { New-Item -ItemType Directory -Path $desktop -Force }
 
           # 1. Install Claude & Chrome via WinGet
-          Write-Host "Installing Apps..."
-          winget install --id Anthropic.Claude -e --silent --accept-package-agreements --accept-source-agreements
-          winget install --id Google.Chrome -e --silent --accept-package-agreements --accept-source-agreements
+          Write-Host "Installing Apps (this may take a moment)..."
+          # Try machine scope, fallback to user scope
+          winget install --id Anthropic.Claude -e --silent --accept-package-agreements --accept-source-agreements --scope machine
+          if ($LASTEXITCODE -ne 0) {
+              Write-Host "Machine scope install failed, trying user scope..."
+              winget install --id Anthropic.Claude -e --silent --accept-package-agreements --accept-source-agreements --scope user
+          }
+          winget install --id Google.Chrome -e --silent --accept-package-agreements --accept-source-agreements --scope machine
 
           # 2. Setup FreeLLMAPI
           if (!(Test-Path "C:\FreeLLMAPI")) {
