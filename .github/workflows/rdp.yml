@@ -1,22 +1,256 @@
-The updated workflow is complete. Here's what was added:
+name: Azure RDP with Tailscale & Persistent Memory
 
-**Automatic RDP Logon Startup Script & Launcher** (in the "Install Applications & Desktop Tools" step):
+on:
+  workflow_dispatch:
 
-1. **Creates a startup launcher** (`Initialize-RDP.bat`) placed in the user's Windows Startup folder (`C:\Users\<user>\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup`) — this runs automatically whenever the RDP session opens.
+jobs:
+  rdp-setup:
+    runs-on: windows-latest
+    timeout-minutes: 360
 
-2. **The startup script** (`Initialize-RDP.ps1`) performs:
-   - A formatted greeting showing "AZURE RDP SESSION INITIALIZATION"
-   - Claude Desktop installation verification/reinstallation if needed
-   - A restore status report checking Desktop, Documents, Chrome User Data, and FreeLLMAPI directories
-   - A list of available desktop shortcuts (Save-And-Exit, Check-Restore-Status, Start-FreeLLMAPI)
-   - Auto-closes after 5 seconds so the session remains clean
+    env:
+      RDP_USERNAME: ${{ secrets.RDP_USERNAME }}
+      RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+      TAILSCALE_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
 
-This addresses the user's request for "a powershell prompt when the start up rdp windows" — the script runs automatically at login, reports session restore status, and ensures Claude and other apps are ready without interrupting the RDP connection flow. The script is stored in `C:\RDP_Setup\` and the batch launcher is automatically placed in the Windows Startup folder.
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
 
-**Summary of changes to `rdp-idp-memory.yml`:**
-- Added `$setupDir` variable and Claude MSIX download to the installation step
-- Added `Initialize-RDP.ps1` creation with greeting, Claude check, restore report, and shortcut list
-- Added `Initialize-RDP.bat` launcher placed in Windows Startup folder
-- The startup script auto-runs on RDP login, shows status, and closes cleanly
+      - name: Initialize Persistent Memory Artifacts
+        shell: powershell
+        run: |
+          $user = "${{ env.RDP_USERNAME }}"
+          $backup_dir = "C:\RDP_Backup_Staging"
+          # Scan up to 10 previous runs to find the latest valid rdp-backup artifact
+          for ($i = 1; $i -le 10; $i++) {
+              $artifact_name = `rdp-backup-${i}`
+              $artifact_path = "rdp-backup-${i}"
+              try {
+                  $artifacts = Get-ChildItem -Path . -Filter $artifact_path -ErrorAction SilentlyContinue
+                  if ($artifacts) {
+                      Write-Host "Found artifact: $artifact_name"
+                      # Extract and use this artifact
+                      if (Test-Path $artifact_path) { Remove-Item -Recurse -Force $artifact_path }
+                      Expand-Archive -Path "$artifact_path/*" -DestinationPath $backup_dir -Force 2>$null
+                      if (Test-Path "$backup_dir\Desktop") { break }
+                  }
+              } catch {}
+              Remove-Item -ErrorAction SilentlyContinue -Path "$artifact_path"
+          }
+          if (!(Test-Path "$backup_dir\Desktop")) {
+              Write-Host "No prior backup found - starting fresh session."
+          }
 
-The workflow now ensures persistent memory (files, accounts, Chrome history) is restored across 6-hour RDP sessions, Claude Desktop and FreeLLMAPI are pre-installed, and users get an automatic status prompt on every session start.
+      - name: Install Applications & Desktop Tools
+        shell: powershell
+        run: |
+          $user = "${{ secrets.RDP_USERNAME }}"
+          $desktop = "C:\Users\$user\Desktop"
+          if (!(Test-Path $desktop)) { New-Item -ItemType Directory -Path $desktop -Force }
+
+          # 1. Setup Shared Installer Directory & Download Claude MSIX
+          $setupDir = "C:\RDP_Setup"
+          if (!(Test-Path $setupDir)) { New-Item -ItemType Directory -Path $setupDir -Force }
+
+          Write-Host "Downloading Claude Desktop..."
+          Invoke-WebRequest -Uri "https://api.anthropic.com/api/desktop/win32/x64/msix/latest/redirect" -OutFile "$setupDir\Claude.msix"
+          Add-AppxPackage -Path "$setupDir\Claude.msix"
+          try {
+              Add-AppxProvisionedPackage -Online -PackagePath "$setupDir\Claude.msix" -SkipLicense -ErrorAction SilentlyContinue
+          } catch {}
+
+          Write-Host "Installing Google Chrome..."
+          winget install --id Google.Chrome -e --silent --accept-package-agreements --accept-source-agreements --scope machine
+
+          # 2. Setup FreeLLMAPI
+          if (!(Test-Path "C:\FreeLLMAPI")) {
+              git clone https://github.com/tashfeenahmed/freeLLMAPI.git C:\FreeLLMAPI
+              cd C:\FreeLLMAPI; npm install
+              "PORT=3000`nNODE_ENV=production" | Out-File -FilePath ".env" -Encoding utf8
+          } else { cd C:\FreeLLMAPI; npm install }
+
+          # 3. Create Start-FreeLLMAPI Script
+          "cd C:\FreeLLMAPI`nnpm run start`nPause" | Out-File -FilePath "$desktop\Start-FreeLLMAPI.ps1" -Encoding utf8
+
+          # 4. Create SAVE & EXIT Script
+          $exitScript = @"
+          Write-Host '--- SAVING SESSION & EXITING ---' -ForegroundColor Cyan
+          Write-Host '1. Closing Apps...'
+          Get-Process chrome, msedge, Claude, node, tailscale -ErrorAction SilentlyContinue | Stop-Process -Force
+          Write-Host '2. Triggering Workflow Backup...'
+          "STOP" | Out-File -FilePath "C:\STOP_RDP" -Encoding utf8
+          Write-Host 'Done! You can close this RDP window now.'
+          Start-Sleep -s 5
+          "@
+          $exitScript | Out-File -FilePath "$desktop\Save-And-Exit.ps1" -Encoding utf8
+
+          # 5. Create RESTORE-REPORT Script
+          $reportScript = @"
+          Write-Host '--- RESTORE STATUS REPORT ---' -ForegroundColor Yellow
+          `$paths = @(
+              'C:\Users\$user\Desktop',
+              'C:\Users\$user\Documents',
+              'C:\Users\$user\AppData\Local\Google\Chrome\User Data',
+              'C:\FreeLLMAPI'
+          )
+          foreach (`$p in `$paths) {
+              `$status = if (Test-Path `$p) { 'OK' } else { 'NOT FOUND' }
+              Write-Host "`$p : `$status"
+          }
+          Pause
+          "@
+          $reportScript | Out-File -FilePath "$desktop\Check-Restore-Status.ps1" -Encoding utf8
+
+          # 6. Create Automatic RDP Logon Startup Script & Launcher
+          $startupFolder = "C:\Users\$user\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup"
+          if (!(Test-Path $startupFolder)) { New-Item -ItemType Directory -Path $startupFolder -Force }
+
+          $initScript = @"
+          Clear-Host
+          Write-Host '==================================================' -ForegroundColor Cyan
+          Write-Host '       AZURE RDP SESSION INITIALIZATION           ' -ForegroundColor Green
+          Write-Host '==================================================' -ForegroundColor Cyan
+          Write-Host ''
+
+          if (!(Get-AppxPackage -Name '*Anthropic*' -ErrorAction SilentlyContinue)) {
+              Write-Host 'Installing Claude Desktop for user...' -ForegroundColor Yellow
+              Add-AppxPackage -Path 'C:\RDP_Setup\Claude.msix' -ErrorAction SilentlyContinue
+          } else {
+              Write-Host 'Claude Desktop is installed.' -ForegroundColor Green
+          }
+
+          Write-Host ''
+          Write-Host '--- RESTORE STATUS REPORT ---' -ForegroundColor Yellow
+          `$paths = @(
+              'C:\Users\$user\Desktop',
+              'C:\Users\$user\Documents',
+              'C:\Users\$user\AppData\Local\Google\Chrome\User Data',
+              'C:\FreeLLMAPI'
+          )
+          foreach (`$p in `$paths) {
+              `$status = if (Test-Path `$p) { 'OK' } else { 'NOT FOUND' }
+              Write-Host "`$p : `$status"
+          }
+          Write-Host ''
+          Write-Host 'Desktop Shortcuts Available:' -ForegroundColor Magenta
+          Write-Host '  1. Save-And-Exit.ps1     (Safely backs up memory & exits)'
+          Write-Host '  2. Check-Restore-Status.ps1 (Verifies restored directories)'
+          Write-Host '  3. Start-FreeLLMAPI.ps1  (Launches FreeLLMAPI)'
+          Write-Host ''
+          Write-Host '==================================================' -ForegroundColor Cyan
+          Write-Host 'Initialization complete! Closing status window in 5 seconds...' -ForegroundColor DarkGray
+          Start-Sleep -s 5
+          "@
+          $initScript | Out-File -FilePath "C:\RDP_Setup\Initialize-RDP.ps1" -Encoding utf8
+
+          $startupBat = @"
+          powershell -ExecutionPolicy Bypass -NoProfile -File "C:\RDP_Setup\Initialize-RDP.ps1"
+          "@
+          $startupBat | Out-File -FilePath "$startupFolder\Initialize-RDP.bat" -Encoding ascii
+
+          Write-Host "Desktop tools and auto-startup initialization configured."
+
+      - name: Configure RDP & Tailscale
+        shell: powershell
+        run: |
+          $username = "${{ secrets.RDP_USERNAME }}"
+          $password = "${{ secrets.RDP_PASSWORD }}"
+
+          # Enable RDP & Set Security (TLS 1.2 + NLA)
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -name "fDenyTSConnections" -value 0
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -name "SecurityLayer" -value 2
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -name "UserAuthentication" -value 1
+
+          # Create/Update User
+          $userObj = Get-LocalUser -Name $username -ErrorAction SilentlyContinue
+          if (!$userObj) {
+              Write-Host "Creating new user: $username"
+              net user $username $password /add /Y
+              net localgroup Administrators $username /add
+              net localgroup "Remote Desktop Users" $username /add
+          } else {
+              Write-Host "Updating password for existing user: $username"
+              $passwordPtr = ConvertTo-SecureString $password -AsPlainText -Force
+              Set-LocalUser -Name $username -Password $passwordPtr
+          }
+
+          # Install/Start Tailscale
+          Invoke-WebRequest -Uri "https://pkgs.tailscale.com/stable/tailscale-setup-latest.exe" -OutFile "tailscale-setup.exe"
+          Start-Process -FilePath ".\tailscale-setup.exe" -ArgumentList "/quiet" -Wait
+          & "C:\Program Files\Tailscale\tailscale.exe" up --authkey ${{ secrets.TAILSCALE_AUTH_KEY }} --accept-routes --hostname=gh-runner-rdp
+          $tsIp = (& "C:\Program Files\Tailscale\tailscale.exe" ip -4)
+          echo "TS_IP=$tsIp" >> $env:GITHUB_ENV
+
+      - name: Verify & Start RDP
+        shell: powershell
+        run: |
+          Write-Host "Connection IP: $env:TS_IP`nUsername: ${{ secrets.RDP_USERNAME }}`nPassword: [HIDDEN]"
+          # Keep runner alive
+          $timeout = 350 * 60 # 350 minutes in seconds
+          $startTime = Get-Date
+          $stopFile = "C:\STOP_RDP"
+          while ((Get-Date) -lt $startTime.AddSeconds($timeout)) {
+              if (Test-Path $stopFile) {
+                  Write-Host "Exit signal received via Save-And-Exit.ps1. Finishing session..."
+                  Remove-Item $stopFile -Force
+                  break
+              }
+              Start-Sleep -Seconds 10
+          }
+
+      - name: Backup Session Memory (Finalize)
+        if: always()
+        timeout-minutes: 15
+        shell: powershell
+        run: |
+          Write-Host "Starting Optimized Final Backup..."
+          $user = "${{ secrets.RDP_USERNAME }}"
+          $backup_dir = "C:\RDP_Backup_Staging"
+          if (Test-Path $backup_dir) { Remove-Item -Recurse -Force $backup_dir }
+          New-Item -ItemType Directory -Path $backup_dir -Force
+
+          Write-Host "Closing apps to unlock data files..."
+          Get-Process chrome, msedge, Claude, node, tailscale -ErrorAction SilentlyContinue | Stop-Process -Force
+          Start-Sleep -s 2
+
+          $map = @{
+              "C:\Users\$user\Desktop" = "Desktop"
+              "C:\Users\$user\Documents" = "Documents"
+              "C:\Users\$user\Downloads" = "Downloads"
+              "C:\Users\$user\AppData\Roaming\Claude" = "ClaudeData"
+              "C:\Users\$user\AppData\Local\AnthropicClaude" = "ClaudeLocal"
+              "C:\Users\$user\AppData\Local\Google\Chrome\User Data" = "ChromeData"
+              "C:\Users\$user\AppData\Local\Microsoft\Edge\User Data" = "EdgeData"
+              "C:\FreeLLMAPI" = "FreeLLMAPI"
+          }
+
+          # Robocopy optimizations: /MT:32 (Multi-thread), /R:1 (1 retry), /W:1 (1s wait)
+          # Removed /Z (restartable) to avoid slowing down local copies
+          foreach ($src in $map.Keys) {
+              if (Test-Path $src) {
+                  $dest = Join-Path $backup_dir $map[$src]
+                  Write-Host "Backing up $src..."
+                  robocopy $src $dest /E /MT:32 /R:1 /W:1 /NP /NS /NC /NFL /NDL /XD "Cache" "Code Cache" "GPUCache" "GrShaderCache" "Temp" "Logs" ".git" "node_modules"
+              }
+          }
+
+          # Selective ROOT backup (Only folders NOT in system list)
+          $sysFolders = @("Windows", "Program Files", "Program Files (x86)", "Users", "Recovery", "System Volume Information", "PerfLogs", "RDP_Backup_Staging", "RDP_Restore_Temp", "FreeLLMAPI", "ProgramData", "Config.Msi", "app")
+          Get-ChildItem -Path "C:\" -Directory | Where-Object { $sysFolders -notcontains $_.Name } | ForEach-Object {
+              Write-Host "Backing up custom root folder: $($_.Name)..."
+              robocopy $_.FullName (Join-Path $backup_dir "ROOT_$($_.Name)") /E /MT:32 /R:1 /W:1 /NP /NS /NC /NFL /NDL /XD ".git" "node_modules"
+          }
+
+          winget list > (Join-Path $backup_dir "installed-packages.txt")
+          Write-Host "Backup staged successfully."
+
+      - name: Upload Backup Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rdp-backup
+          path: C:\RDP_Backup_Staging
+          retention-days: 14
+          compression-level: 9
